@@ -167,7 +167,43 @@ public class DanmuHelper {
         DanmuStyle.invalidate();
     }
 
-    public static boolean isBold() {
+    /** 是否显示底部固定弹幕（B 站 mode=4），关掉即屏蔽，参考 FongMi DanmakuSetting.isShowBottom */
+    public static boolean isShowBottom() {
+        return Hawk.get(HawkConfig.DANMU_SHOW_BOTTOM, true);
+    }
+
+    public static void setShowBottom(boolean show) {
+        Hawk.put(HawkConfig.DANMU_SHOW_BOTTOM, show);
+    }
+
+    /** 是否显示顶部固定弹幕（B 站 mode=5） */
+    public static boolean isShowTop() {
+        return Hawk.get(HawkConfig.DANMU_SHOW_TOP, true);
+    }
+
+    public static void setShowTop(boolean show) {
+        Hawk.put(HawkConfig.DANMU_SHOW_TOP, show);
+    }
+
+    /** 是否显示滚动弹幕（B 站 mode=1/2/3） */
+    public static boolean isShowScroll() {
+        return Hawk.get(HawkConfig.DANMU_SHOW_SCROLL, true);
+    }
+
+    public static void setShowScroll(boolean show) {
+        Hawk.put(HawkConfig.DANMU_SHOW_SCROLL, show);
+    }
+
+    /** 是否显示逆向弹幕（B 站 mode=6） */
+    public static boolean isShowReverse() {
+        return Hawk.get(HawkConfig.DANMU_SHOW_REVERSE, true);
+    }
+
+    public static void setShowReverse(boolean show) {
+        Hawk.put(HawkConfig.DANMU_SHOW_REVERSE, show);
+    }
+
+public static boolean isBold() {
         return Hawk.get(HawkConfig.DANMU_BOLD, false);
     }
 
