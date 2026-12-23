@@ -192,6 +192,10 @@ public class FrameDanmuController implements DanmuController {
             case 7: return; // 简报里没有高级弹幕的运动参数
             default: type = FrameComments.TYPE_SCROLL; break;
         }
+        if (type == FrameComments.TYPE_BOTTOM && !DanmuHelper.isShowBottom()) return;
+        if (type == FrameComments.TYPE_TOP && !DanmuHelper.isShowTop()) return;
+        if (type == FrameComments.TYPE_SCROLL && !DanmuHelper.isShowScroll()) return;
+        if (type == FrameComments.TYPE_REVERSE && !DanmuHelper.isShowReverse()) return;
         int argb = 0xFF000000 | (color == 0 ? 0xFFFFFF : (color & 0xFFFFFF));
         view.addLive(text, type, argb, fontSize > 0 ? fontSize : 25f);
         liveDanmakuCount++;
