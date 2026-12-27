@@ -127,10 +127,32 @@ class PlayerSession(context: Context) : SeamlessQueueDriver {
     private val main = Handler(Looper.getMainLooper())
     private val watchTimer = PlaybackWatchTimer()
     private var watchTimeActive = false
+    private var stallSinceMs = 0L
+    private var stallRequestId = -1
     private val ticker = object : Runnable {
         override fun run() {
             updateWatchTime()
             syncProgress()
+            // 卡死检测：点播起播后一直缓冲/准备、进度不动超过 10 秒，判定失败自动换源
+            val req = request
+            if (req != null && !req.isLive && onPlaybackError != null &&
+                playState != VideoView.STATE_PLAYING && playState != VideoView.STATE_PAUSED &&
+                playState != VideoView.STATE_IDLE && playState != VideoView.STATE_ERROR &&
+                playState != VideoView.STATE_PLAYBACK_COMPLETED
+            ) {
+                val now = android.os.SystemClock.elapsedRealtime()
+                if (stallRequestId != req.requestId) {
+                    stallRequestId = req.requestId
+                    stallSinceMs = now
+                } else if (now - stallSinceMs > 10_000L) {
+                    stallSinceMs = now
+                    message = PLAYBACK_ERROR_HINT
+                    onPlaybackError?.invoke(req, videoView.currentPosition.coerceAtLeast(0L))
+                }
+            } else {
+                stallSinceMs = 0L
+                stallRequestId = -1
+            }
             // 会话还在（未结束/未出错）就持续轮询，不依赖 playing，防止状态卡死
             val alive = playState != VideoView.STATE_IDLE &&
                 playState != VideoView.STATE_ERROR &&
@@ -176,6 +198,14 @@ class PlayerSession(context: Context) : SeamlessQueueDriver {
             if (request?.isLive == true && !liveRecoveryAttempted) {
                 liveRecoveryAttempted = true
                 if (refreshLivePlayback()) return@Runnable
+            }
+            // 点播失败：先交给详情页自动换线路/换站源续播，接手成功就不弹错误
+            val failed = request
+            if (failed != null && !failed.isLive &&
+                onPlaybackError?.invoke(failed, videoView.currentPosition.coerceAtLeast(0L)) == true
+            ) {
+                message = PLAYBACK_ERROR_HINT
+                return@Runnable
             }
             message = PLAYBACK_ERROR_HINT
         }
@@ -308,6 +338,13 @@ class PlayerSession(context: Context) : SeamlessQueueDriver {
 
     /** 集成功进入 PREPARED 后回调，用于清零线路预载退避计数。 */
     var onEpisodePlaybackReady: (() -> Unit)? = null
+
+    /**
+     * 点播播放失败且确认不是瞬时错误后回调（仿 FongMi 自动换源）：
+     * 参数为失败的请求与失败时的播放位置（毫秒，续播用）；
+     * 返回 true 表示详情页已接手换线路/换站源，播放器不再弹错误提示。
+     */
+    var onPlaybackError: ((PlayRequest, Long) -> Boolean)? = null
 
     /** 获取当前下一集预载实时状态，供「播放信息」展示。 */
     var preloadStatusProvider: (() -> String)? = null
@@ -463,11 +500,14 @@ class PlayerSession(context: Context) : SeamlessQueueDriver {
                                 return
                             }
                         }
-                        // 本地代理/分片首包偶尔失败一次，播放器自己会重试成功；
-                        // 先不弹提示，等一会儿确认还是播不起来再报
+                        // 点播报错立即换源，不等确认；直播仍等一会儿防瞬时失败误报
                         message = ""
                         main.removeCallbacks(errorWatchdog)
-                        main.postDelayed(errorWatchdog, 1500L)
+                        if (activeReq != null && !activeReq.isLive) {
+                            main.post(errorWatchdog)
+                        } else {
+                            main.postDelayed(errorWatchdog, 1500L)
+                        }
                     }
                     VideoView.STATE_PLAYBACK_COMPLETED -> when {
                         request?.isLive == true -> {

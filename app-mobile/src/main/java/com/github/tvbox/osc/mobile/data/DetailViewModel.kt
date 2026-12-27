@@ -47,6 +47,11 @@ class DetailViewModel : ViewModel() {
     private var resolvingTarget: Triple<String, String, String>? = null
     private val pushRedirects = LinkedHashSet<String>()
     private var quickSession = 0
+
+    /** 自动换源（仿 FongMi VodFallbackPolicy）：已失败的线路/站源不再重试，防来回切 */
+    private val fallbackFailedKeys = LinkedHashSet<String>()
+    private var fallbackTitle = ""
+    private var fallbackJob: Job? = null
     private val preloader = NextEpisodePreloader(viewModelScope)
     private fun appContextOrNull(): android.content.Context? =
         runCatching { com.github.tvbox.osc.base.App.getInstance().applicationContext }.getOrNull()
@@ -306,6 +311,8 @@ class DetailViewModel : ViewModel() {
         resumeFlag: String? = null,
         resumeIndex: Int = -1,
         requestedAutoplay: Boolean? = null,
+        fallbackEpisodeIndex: Int = -1,
+        fallbackPositionMs: Long = 0L,
     ) {
         val historyApi = RoomDataManger.currentHistoryApi()
         episodeMetaJob?.cancel()
@@ -386,10 +393,19 @@ class DetailViewModel : ViewModel() {
                 val fallback = playSources.indexOfFirst { it.flag == resumeFlag }
                 val resumeSource = target?.first ?: fallback.coerceAtLeast(0)
                 val episodes = playSources.getOrNull(resumeSource)?.episodes.orEmpty()
-                val startEpisode = target?.second
-                    ?: resumeIndex.takeIf { record == null && fallback >= 0 && it in episodes.indices }
-                    ?: if (episodes.isEmpty()) -1 else 0
-                pendingResumePosition = if (target != null && record != null) record.playPosition.coerceAtLeast(0L) else 0L
+                val startEpisode = if (fallbackEpisodeIndex >= 0 && episodes.isNotEmpty()) {
+                    // 自动换源进来：对齐失败时的集号，新源集数少就钳到最后一集
+                    fallbackEpisodeIndex.coerceIn(episodes.indices)
+                } else {
+                    target?.second
+                        ?: resumeIndex.takeIf { record == null && fallback >= 0 && it in episodes.indices }
+                        ?: if (episodes.isEmpty()) -1 else 0
+                }
+                pendingResumePosition = when {
+                    fallbackEpisodeIndex >= 0 && fallbackPositionMs > 0 -> fallbackPositionMs
+                    target != null && record != null -> record.playPosition.coerceAtLeast(0L)
+                    else -> 0L
+                }
                 pendingResumeEpisode = if (pendingResumePosition > 0) startEpisode else -1
                 pendingResumeSource = resumeSource
                 _state.update {
@@ -819,6 +835,116 @@ class DetailViewModel : ViewModel() {
         val info = current.info ?: return
         val source = current.sources.getOrNull(current.playingSourceIndex) ?: return
         preloader.markRouteHealthy(info.sourceKey, source.flag)
+        // 播起来了，自动换源的失败名单清零，下次失败重新从换线路开始
+        fallbackFailedKeys.clear()
+    }
+
+    /**
+     * 自动换源续播（仿 FongMi VodFallbackPolicy）：
+     * 播放失败先换同一站源的下一条线路，线路全挂再拿片名去其他站源搜同名影片，
+     * 切过去对齐集号并从失败位置续播。返回 true 表示已接手，播放器不用弹错误。
+     */
+    fun onPlaybackError(failed: PlayRequest, positionMs: Long): Boolean {
+        if (failed.isLive) return false
+        return tryAutoFallback(positionMs)
+    }
+
+    private fun tryAutoFallback(positionMs: Long): Boolean {
+        val current = _state.value
+        val info = current.info ?: return false
+        if (info.article != null || current.resolving) return false
+        if (fallbackJob?.isActive == true) return true
+        if (fallbackTitle != info.name) {
+            fallbackTitle = info.name
+            fallbackFailedKeys.clear()
+        }
+        val episodeIndex = current.episodeIndex.takeIf { it >= 0 }
+            ?: current.playingEpisodeIndex.takeIf { it >= 0 } ?: return false
+        val playingIndex = current.playingSourceIndex.takeIf { it >= 0 } ?: current.sourceIndex
+        val playingFlag = current.sources.getOrNull(playingIndex)?.flag.orEmpty()
+        fallbackFailedKeys.add("${info.sourceKey}|${info.id}|$playingFlag")
+        // 当前站源配置 changeable=0 时不参与自动换源（与 FongMi 一致）
+        val bean = runCatching { ApiConfig.get().getSource(info.sourceKey) }.getOrNull()
+        if (bean != null && !bean.isChangeable) return false
+        // 第一级：同一站源还没试过的下一条线路
+        val nextLine = current.sources.indices.firstOrNull { index ->
+            index != playingIndex &&
+                "${info.sourceKey}|${info.id}|${current.sources[index].flag}" !in fallbackFailedKeys &&
+                episodeIndex in current.sources[index].episodes.indices
+        }
+        if (nextLine != null) {
+            _state.update { it.copy(message = "播放失败，自动切换线路：${current.sources[nextLine].flag}") }
+            selectSource(nextLine)
+            pendingResumePosition = positionMs.coerceAtLeast(0L)
+            pendingResumeEpisode = episodeIndex
+            pendingResumeSource = nextLine
+            play(episodeIndex)
+            return true
+        }
+        // 第二级：去其他可搜索且可换源的站源搜同名影片（只认片名完全一致，防串片）
+        // 本次会话整站拉黑：该站源线路全挂，不再重复跳进同一站源（换影片ID也不行）
+        fallbackFailedKeys.add("${info.sourceKey}|${info.id}")
+        fallbackFailedKeys.add("source|${info.sourceKey}")
+        _state.update { it.copy(message = "播放失败，正在其他站源查找《${info.name}》…") }
+        fallbackJob = viewModelScope.launch {
+            val candidate = searchFallbackCandidate(info)
+            if (candidate == null) {
+                _state.update { it.copy(message = "播放失败，其他站源未找到同名影片") }
+                return@launch
+            }
+            _state.update { it.copy(message = "已自动切换到站源：${sourceNameOf(candidate.sourceKey)}") }
+            fetch(
+                candidate.sourceKey, candidate.id, sourceNameOf(candidate.sourceKey),
+                openingItem = candidate, requestedAutoplay = true,
+                fallbackEpisodeIndex = episodeIndex,
+                fallbackPositionMs = positionMs.coerceAtLeast(0L),
+            )
+        }
+        return true
+    }
+
+    /** 并发搜其他站源，返回第一个片名完全一致、且没失败过的候选 */
+    private suspend fun searchFallbackCandidate(info: DetailInfo): VodItem? {
+        val beans = runCatching {
+            ApiConfig.get().sourceBeanList.orEmpty()
+                .filter { it.isSearchable() && it.isChangeable && it.key != info.sourceKey && "source|${it.key}" !in fallbackFailedKeys }
+        }.getOrDefault(emptyList())
+        if (beans.isEmpty()) return null
+        return coroutineScope {
+            val jobs = beans.map { bean ->
+                async {
+                    searchSemaphore.withPermit {
+                        val source = SourceViewModel()
+                        val xml = runCatching {
+                            source.detailFallbackSearchResult.request(6000L) {
+                                withContext(Dispatchers.IO) {
+                                    source.getDetailFallbackSearch(bean.key, info.name, "fallback")
+                                }
+                            }
+                        }.getOrNull()
+                        xml?.movie?.videoList.orEmpty()
+                            .firstOrNull { video ->
+                                !video.id.isNullOrBlank() && video.tag != "folder" &&
+                                    video.name.orEmpty().trim() == info.name.trim() &&
+                                    "${bean.key}|${video.id}" !in fallbackFailedKeys
+                            }
+                            ?.toVodItem(bean.key)
+                    }
+                }
+            }
+            // 先到先切：第一个搜到同名的站源立即采用，不等全部站源返回
+            var found: VodItem? = null
+            val pending = jobs.toMutableList()
+            while (found == null && pending.isNotEmpty()) {
+                val done = kotlinx.coroutines.selects.select {
+                    pending.forEach { job -> job.onAwait { job to it } }
+                }
+                pending.remove(done.first)
+                found = done.second
+            }
+            pending.forEach { it.cancel() }
+            found
+        }
     }
 
     override fun onCleared() {
@@ -1050,7 +1176,11 @@ class DetailViewModel : ViewModel() {
                 )) {
                     is ResolveOutcome.Failure -> {
                         if (requestId != playRequestId) return@launch
-                        _state.update { it.copy(message = outcome.message) }
+                        // 解析不到播放地址也算这条线路挂了，走自动换源；接手成功就不报解析失败
+                        _state.update { it.copy(resolving = false) }
+                        if (!tryAutoFallback(0L)) {
+                            _state.update { it.copy(message = outcome.message) }
+                        }
                     }
                     is ResolveOutcome.PushRedirect -> {
                         if (requestId != playRequestId) return@launch

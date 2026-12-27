@@ -1931,17 +1931,14 @@ fun MobileRoot() {
         )
     }
 
-    // 编辑匹配弹窗（TMDB 详情页）
+    // 搜索站源弹窗（TMDB 详情页放大镜）：搜所有站源同名，选一个切换站源，TMDB 页不变
     tmdbEditMatchFor?.let { route ->
-        TmdbEditMatchSheet(
+        com.github.tvbox.osc.mobile.ui.tmdb.TmdbSourceSearchSheet(
             defaultQuery = route.vodRef?.vodName ?: "",
-            sourceKey = route.vodRef?.sourceKey,
-            vodId = route.vodRef?.vodId ?: "",
             onDismiss = { tmdbEditMatchFor = null },
-            onMatched = { tmdbId, isMovie ->
+            onPicked = { item ->
                 tmdbEditMatchFor = null
-                // 编辑匹配后替换当前详情页
-                tmdbStack = tmdbStack.dropLast(1) + TmdbRoute.Detail(tmdbId, isMovie, route.vodRef)
+                tmdbStack = tmdbStack.dropLast(1) + TmdbRoute.Detail(route.tmdbId, route.isMovie, TmdbVodRef(item.sourceKey, item.vodId, item.vodName, item.pic))
             },
         )
     }
